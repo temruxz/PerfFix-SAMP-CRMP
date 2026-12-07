@@ -14,18 +14,29 @@
 //   - между шагами физики положения машин, людей, объектов и камеры плавно
 //     интерполируются, поэтому картинка остаётся плавной на любом FPS.
 //
+// [Threads] — распределение работы по ядрам (версия 0.3)
+//   - главный поток игры закрепляется за самыми быстрыми ядрами (P-ядра на Intel 12+),
+//     медленные ядра остаются фоновым потокам;
+//   - отдельный фоновый поток заранее читает архивы *.img в память Windows,
+//     а игра открывает их через кэш — модели и текстуры подгружаются из ОЗУ, а не с диска;
+//   - в лог пишется, работает ли видеокарта через многопоточный DXVK.
+//
 // Патчи памяти игры применяются только к gta_sa.exe 1.0 US (на нём же работает CRMP).
 
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <tlhelp32.h>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <cctype>
+#include <vector>
+#include <string>
 
-#define PERFFIX_VERSION "0.2"
+#define PERFFIX_VERSION "0.3"
 
 // ============================================================================
 // Адреса gta_sa.exe 1.0 US
@@ -74,6 +85,12 @@ struct Config {
     int maxStepsPerFrame;
     int interpolateCamera;
     int statsLog;
+
+    int fastCoresForMainThread;
+    int mainThreadPriority;   // 0 = не трогать, 1 = выше обычного, 2 = наивысший
+    int cachedArchives;
+    int prefetchArchives;
+    int prefetchMaxMB;
 };
 
 static Config g_cfg;
@@ -119,6 +136,12 @@ static void LoadConfig()
     g_cfg.maxStepsPerFrame  = Clamp(ReadInt("Physics", "MaxStepsPerFrame", 4), 1, 10);
     g_cfg.interpolateCamera = ReadInt("Physics", "InterpolateCamera", 1);
     g_cfg.statsLog          = ReadInt("Physics", "StatsLog", 1);
+
+    g_cfg.fastCoresForMainThread = ReadInt("Threads", "FastCoresForMainThread", 1);
+    g_cfg.mainThreadPriority     = Clamp(ReadInt("Threads", "MainThreadPriority", 1), 0, 2);
+    g_cfg.cachedArchives         = ReadInt("Threads", "CachedArchives", 1);
+    g_cfg.prefetchArchives       = ReadInt("Threads", "PrefetchArchives", 1);
+    g_cfg.prefetchMaxMB          = Clamp(ReadInt("Threads", "PrefetchMaxMB", 2048), 0, 8192);
 }
 
 // ============================================================================
@@ -565,10 +588,12 @@ static void LogStats()
 }
 
 static volatile unsigned g_hookCalls;
+static volatile DWORD    g_gameThreadId; // поток, из которого игра вызывает свою логику
 
 static void __cdecl Hook_GameProcess()
 {
     ++g_hookCalls;
+    if (!g_gameThreadId) g_gameThreadId = GetCurrentThreadId();
     ++g_stats.frames;
     RestoreAll();
 
@@ -670,6 +695,276 @@ static void CheckPhysicsHookAlive()
 }
 
 // ============================================================================
+// Потоки и ядра
+// ============================================================================
+
+// Своя копия SYSTEM_CPU_SET_INFORMATION — чтобы не зависеть от версии Windows SDK.
+struct PfCpuSet {
+    DWORD Size;
+    DWORD Type;            // 0 = CpuSetInformation
+    DWORD Id;
+    WORD  Group;
+    BYTE  LogicalProcessorIndex, CoreIndex, LastLevelCacheIndex, NumaNodeIndex;
+    BYTE  EfficiencyClass; // больше = быстрее (P-ядра на Intel 12+)
+    BYTE  AllFlags;
+    DWORD Reserved;
+    DWORD64 AllocationTag;
+};
+typedef BOOL (WINAPI* GetSystemCpuSetInformation_t)(void*, ULONG, PULONG, HANDLE, ULONG);
+typedef BOOL (WINAPI* SetThreadSelectedCpuSets_t)(HANDLE, const ULONG*, ULONG);
+
+struct CoreLayout {
+    std::vector<ULONG> fast, slow;
+    bool hybrid = false;
+    bool ok = false;
+};
+
+static CoreLayout GetCoreLayout()
+{
+    CoreLayout L;
+    auto getInfo = (GetSystemCpuSetInformation_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetSystemCpuSetInformation");
+    if (!getInfo) return L; // Windows 7/8
+    ULONG len = 0;
+    getInfo(nullptr, 0, &len, GetCurrentProcess(), 0);
+    if (!len) return L;
+    std::vector<uint8_t> buf(len);
+    if (!getInfo(buf.data(), len, &len, GetCurrentProcess(), 0)) return L;
+
+    BYTE maxClass = 0, minClass = 255;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (ULONG off = 0; off + sizeof(DWORD) * 2 <= len; ) {
+            const PfCpuSet* e = (const PfCpuSet*)(buf.data() + off);
+            if (e->Size == 0) break;
+            if (e->Type == 0) {
+                if (pass == 0) {
+                    if (e->EfficiencyClass > maxClass) maxClass = e->EfficiencyClass;
+                    if (e->EfficiencyClass < minClass) minClass = e->EfficiencyClass;
+                } else {
+                    (e->EfficiencyClass == maxClass ? L.fast : L.slow).push_back(e->Id);
+                }
+            }
+            off += e->Size;
+        }
+    }
+    L.hybrid = maxClass != minClass;
+    L.ok = !L.fast.empty();
+    return L;
+}
+
+static bool SetThreadCpuSets(HANDLE thread, const std::vector<ULONG>& ids)
+{
+    auto setSets = (SetThreadSelectedCpuSets_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadSelectedCpuSets");
+    return setSets && !ids.empty() && setSets(thread, ids.data(), (ULONG)ids.size());
+}
+
+// Главный поток процесса — самый первый созданный.
+static DWORD FindMainThreadId(int* threadCount)
+{
+    DWORD best = 0;
+    ULONGLONG bestTime = ~0ull;
+    *threadCount = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    THREADENTRY32 te;
+    te.dwSize = sizeof(te);
+    DWORD pid = GetCurrentProcessId();
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid) continue;
+        ++*threadCount;
+        HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        if (!h) continue;
+        FILETIME c, e, k, u;
+        if (GetThreadTimes(h, &c, &e, &k, &u)) {
+            ULONGLONG t = ((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime;
+            if (t < bestTime) { bestTime = t; best = te.th32ThreadID; }
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(snap);
+    return best;
+}
+
+static void ApplyThreadPlacement()
+{
+    int threads = 0;
+    DWORD earliest = FindMainThreadId(&threads);
+    DWORD mainId = g_gameThreadId ? g_gameThreadId : earliest;
+    if (!mainId) { Log("[!!] Потоки: не удалось найти главный поток игры"); return; }
+    Log("[ok] Потоки: в игре %d потоков, главный — #%lu%s", threads, mainId,
+        g_gameThreadId ? (g_gameThreadId == earliest ? " (подтверждён)" : " (по перехвату физики)") : "");
+
+    HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION | THREAD_SET_LIMITED_INFORMATION, FALSE, mainId);
+    if (!h) { Log("[!!] Потоки: нет доступа к главному потоку (ошибка %lu)", GetLastError()); return; }
+
+    if (g_cfg.mainThreadPriority > 0) {
+        int pr = g_cfg.mainThreadPriority >= 2 ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL;
+        Log(SetThreadPriority(h, pr) ? "[ok] Потоки: приоритет главного потока поднят"
+                                     : "[!!] Потоки: не удалось поднять приоритет главного потока");
+    }
+
+    if (g_cfg.fastCoresForMainThread) {
+        CoreLayout L = GetCoreLayout();
+        if (!L.ok)
+            Log("[--] Потоки: Windows не сообщает типы ядер (нужна Windows 10+)");
+        else if (!L.hybrid)
+            Log("[ok] Потоки: все %u логических ядер одинаковые — главный поток может работать на любом",
+                (unsigned)L.fast.size());
+        else if (SetThreadCpuSets(h, L.fast))
+            Log("[ok] Потоки: главный поток закреплён за %u быстрыми ядрами, %u медленных отданы фоновым потокам",
+                (unsigned)L.fast.size(), (unsigned)L.slow.size());
+        else
+            Log("[!!] Потоки: не удалось закрепить главный поток за быстрыми ядрами (ошибка %lu)", GetLastError());
+    }
+    CloseHandle(h);
+}
+
+// --- архивы *.img через кэш Windows ---
+// Игра открывает архивы с FILE_FLAG_NO_BUFFERING, то есть каждый раз читает их с диска в обход
+// кэша. Убираем этот флаг — повторные чтения и всё, что заранее прочитал фоновый поток, идут из ОЗУ.
+typedef HANDLE (WINAPI* CreateFileA_t)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE);
+static CreateFileA_t  g_origCreateFileA;
+static volatile LONG  g_imgOpened, g_imgUncached;
+
+static bool HasImgExt(const char* p)
+{
+    size_t n = strlen(p);
+    return n > 4 && _stricmp(p + n - 4, ".img") == 0;
+}
+
+static HANDLE WINAPI Hook_CreateFileA(LPCSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
+                                      DWORD disposition, DWORD flags, HANDLE templ)
+{
+    if (name && HasImgExt(name)) {
+        InterlockedIncrement(&g_imgOpened);
+        if (flags & FILE_FLAG_NO_BUFFERING) {
+            flags &= ~FILE_FLAG_NO_BUFFERING;
+            InterlockedIncrement(&g_imgUncached);
+        }
+    }
+    return g_origCreateFileA(name, access, share, sa, disposition, flags, templ);
+}
+
+// Ищет ячейку таблицы импорта модуля для функции dll!func.
+static void** FindImportSlot(HMODULE mod, const char* dll, const char* func)
+{
+    uint8_t* base = (uint8_t*)mod;
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return nullptr;
+    void* real = (void*)GetProcAddress(GetModuleHandleA(dll), func);
+
+    for (IMAGE_IMPORT_DESCRIPTOR* imp = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); imp->Name; ++imp) {
+        if (_stricmp((const char*)(base + imp->Name), dll) != 0) continue;
+        IMAGE_THUNK_DATA* iat = (IMAGE_THUNK_DATA*)(base + imp->FirstThunk);
+        IMAGE_THUNK_DATA* names = imp->OriginalFirstThunk ? (IMAGE_THUNK_DATA*)(base + imp->OriginalFirstThunk) : nullptr;
+        for (int i = 0; iat[i].u1.Function; ++i) {
+            if (names && !IMAGE_SNAP_BY_ORDINAL(names[i].u1.Ordinal)) {
+                IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(base + names[i].u1.AddressOfData);
+                if (strcmp((const char*)ibn->Name, func) == 0) return (void**)&iat[i].u1.Function;
+            } else if (real && (void*)iat[i].u1.Function == real) {
+                return (void**)&iat[i].u1.Function;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void InstallArchiveCacheHook()
+{
+    void** slot = FindImportSlot(GetModuleHandleA(NULL), "kernel32.dll", "CreateFileA");
+    if (!slot) { Log("[--] Архивы: импорт CreateFileA не найден — кэш архивов не включён"); return; }
+    g_origCreateFileA = (CreateFileA_t)*slot;
+    if (WriteMem<uintptr_t>((uintptr_t)slot, (uintptr_t)&Hook_CreateFileA))
+        Log("[ok] Архивы: перехват открытия *.img установлен");
+}
+
+static void CollectImgFiles(const std::string& dir, std::vector<std::string>& out)
+{
+    WIN32_FIND_DATAA fd;
+    HANDLE f = FindFirstFileA((dir + "\\*.img").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) out.push_back(dir + "\\" + fd.cFileName);
+    } while (FindNextFileA(f, &fd));
+    FindClose(f);
+}
+
+// Фоновый поток: пока идёт загрузка игры, читает архивы в кэш Windows.
+static DWORD WINAPI PrefetchThread(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    CoreLayout L = GetCoreLayout();
+    bool onSlowCores = L.ok && L.hybrid && SetThreadCpuSets(GetCurrentThread(), L.slow);
+
+    char exe[MAX_PATH];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    if (char* slash = strrchr(exe, '\\')) *slash = 0;
+    std::string root = exe;
+
+    std::vector<std::string> files;
+    CollectImgFiles(root + "\\models", files);           // gta3.img, gta_int.img — сначала основное
+    WIN32_FIND_DATAA fd;
+    HANDLE f = FindFirstFileA((root + "\\*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {                     // SAMP, CRMP и другие папки модов
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.' &&
+                _stricmp(fd.cFileName, "models") != 0)
+                CollectImgFiles(root + "\\" + fd.cFileName, files);
+        } while (FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+    CollectImgFiles(root, files);
+
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    GlobalMemoryStatusEx(&ms);
+    long long availMB  = (long long)(ms.ullAvailPhys >> 20);
+    long long budgetMB = availMB - 2048;                 // оставляем системе и игре минимум 2 ГБ
+    if (budgetMB > g_cfg.prefetchMaxMB) budgetMB = g_cfg.prefetchMaxMB;
+    if (budgetMB < 128) {
+        Log("[--] Предзагрузка: мало свободной памяти (%lld МБ), пропускаю", availMB);
+        return 0;
+    }
+
+    const DWORD CHUNK = 1 << 20;
+    void* buf = VirtualAlloc(NULL, CHUNK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!buf) return 0;
+    unsigned long long readBytes = 0, budget = (unsigned long long)budgetMB << 20;
+    int done = 0;
+    DWORD t0 = GetTickCount();
+    for (const std::string& path : files) {
+        if (readBytes >= budget) break;
+        HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        DWORD got = 0;
+        while (readBytes < budget && ReadFile(h, buf, CHUNK, &got, NULL) && got) readBytes += got;
+        CloseHandle(h);
+        ++done;
+    }
+    VirtualFree(buf, 0, MEM_RELEASE);
+    Log("[ok] Предзагрузка: %d архивов, %llu МБ за %.1f с (отдельный поток%s)",
+        done, readBytes >> 20, (GetTickCount() - t0) / 1000.0, onSlowCores ? " на медленных ядрах" : "");
+    return 0;
+}
+
+static void CheckGraphicsApi()
+{
+    HMODULE d3d = GetModuleHandleA("d3d9.dll");
+    if (!d3d) { Log("[--] Видеокарта: d3d9.dll не загружен"); return; }
+    char path[MAX_PATH] = {0}, low[MAX_PATH] = {0};
+    GetModuleFileNameA(d3d, path, MAX_PATH);
+    for (int i = 0; i < MAX_PATH && path[i]; ++i) low[i] = (char)tolower((unsigned char)path[i]);
+    if (strstr(low, "\\system32\\") || strstr(low, "\\syswow64\\"))
+        Log("[--] Видеокарта: системный DirectX 9 — драйвер видеокарты работает в одном потоке. "
+            "Для многопоточной работы положите DXVK (x32\\d3d9.dll) в папку игры");
+    else
+        Log("[ok] Видеокарта: сторонний d3d9.dll (%s). Если это DXVK — работа с видеокартой идёт в нескольких потоках", path);
+}
+
+// ============================================================================
 // Запуск
 // ============================================================================
 static DWORD WINAPI WorkerThread(LPVOID)
@@ -684,6 +979,10 @@ static DWORD WINAPI WorkerThread(LPVOID)
 
     Sleep(5000); // даём SA-MP/CRMP поставить свои перехваты
     CheckPhysicsHookAlive();
+    ApplyThreadPlacement();
+    CheckGraphicsApi();
+    if (g_origCreateFileA)
+        Log("[ok] Архивы: игра открыла %ld архивов, через кэш Windows переведено %ld", g_imgOpened, g_imgUncached);
 
     if (g_cfg.fps > 0 && g_cfg.forceFps) {
         for (;;) {          // SA-MP/CRMP при подключении к серверу ставят свой лимит — возвращаем наш
@@ -717,6 +1016,10 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
     }
 
     ApplyStreamingMemory(); // рано — чтобы стартовая загрузка мира уже шла с большим лимитом
+
+    if (g_cfg.cachedArchives) InstallArchiveCacheHook(); // до того, как игра откроет архивы
+    if (g_cfg.cachedArchives && g_cfg.prefetchArchives)
+        if (HANDLE t = CreateThread(NULL, 0, PrefetchThread, NULL, 0, NULL)) CloseHandle(t);
 
     if (g_cfg.physicsEnabled) {
         g_fixedStep = 50.0f / (float)g_cfg.physicsHz;
