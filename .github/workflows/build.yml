@@ -1,0 +1,38 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Build PerfFix.asi
+        run: cl /nologo /O2 /MT /LD /EHsc /utf-8 PerfFix.cpp /Fe:PerfFix.asi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PerfFix
+          path: PerfFix.asi
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest PerfFix.asi PerfFix.ini \
+            --target "${{ github.sha }}" \
+            --title "PerfFix — последняя сборка" \
+            --notes "Скачайте PerfFix.asi и положите в папку игры. PerfFix.ini — по желанию, для настроек."
