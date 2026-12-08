@@ -19,12 +19,16 @@ jobs:
           arch: x86
 
       - name: Build PerfFix.asi
-        run: cl /nologo /O2 /MT /LD /EHsc /utf-8 PerfFix.cpp /Fe:PerfFix.asi
+        run: |
+          cl /nologo /O2 /MT /LD /EHsc /utf-8 PerfFix.cpp /Fe:PerfFix.asi
+          copy PerfFix.asi PerfFix.dll
 
       - uses: actions/upload-artifact@v4
         with:
           name: PerfFix
-          path: PerfFix.asi
+          path: |
+            PerfFix.asi
+            PerfFix.dll
 
       - name: Publish release
         shell: bash
@@ -32,7 +36,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest PerfFix.asi PerfFix.ini \
+          gh release create latest PerfFix.asi PerfFix.dll PerfFix.ini \
             --target "${{ github.sha }}" \
             --title "PerfFix — последняя сборка" \
-            --notes "Скачайте PerfFix.asi и положите в папку игры. PerfFix.ini — по желанию, для настроек."
+            --notes "SA-MP / CRMP: скачайте PerfFix.asi и положите в папку игры. Клиенты с папкой asi (например, Amazing Online): скачайте PerfFix.dll и положите в папку asi. PerfFix.ini — по желанию, для настроек."
