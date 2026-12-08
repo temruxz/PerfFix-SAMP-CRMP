@@ -22,6 +22,8 @@
 //   - в лог пишется, работает ли видеокарта через многопоточный DXVK.
 //
 // Патчи памяти игры применяются только к gta_sa.exe 1.0 US (на нём же работает CRMP).
+// Если плагин загружен как .dll (папка asi у клиентов со своим загрузчиком), PerfFix.ini
+// и PerfFix.log лежат в папке игры, а не рядом с плагином.
 
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
@@ -36,7 +38,7 @@
 #include <vector>
 #include <string>
 
-#define PERFFIX_VERSION "0.4"
+#define PERFFIX_VERSION "0.4.1"
 #define PERFFIX_AUTHOR  "temruxz"
 
 // ============================================================================
@@ -1098,6 +1100,20 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
 
     GetModuleFileNameA(module, g_iniPath, MAX_PATH);
     char* dot = strrchr(g_iniPath, '.');
+    // Загрузчики некоторых клиентов (например, папка asi у Amazing Online) пытаются запустить
+    // каждый файл своей папки, в том числе .log и .ini — и падают с ошибкой «Bad Image».
+    // Поэтому, если плагин загружен не как .asi, его ini и лог лежат в папке игры.
+    if (!(dot && _stricmp(dot, ".asi") == 0)) {
+        char exe[MAX_PATH];
+        if (GetModuleFileNameA(NULL, exe, MAX_PATH)) {
+            char* slash = strrchr(exe, '\\');
+            if (slash) {
+                slash[1] = 0;
+                snprintf(g_iniPath, MAX_PATH, "%sPerfFix", exe);
+                dot = NULL;
+            }
+        }
+    }
     if (dot) *dot = 0;
     snprintf(g_logPath, MAX_PATH, "%s.log", g_iniPath);
     strncat(g_iniPath, ".ini", MAX_PATH - strlen(g_iniPath) - 1);
